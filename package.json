@@ -1,7 +1,7 @@
 {
 	"name": "@ersintarhan/pi-lite-compact",
-	"version": "0.1.2",
-	"description": "Pi's native compaction, summarized by a model of your choice. Optional early trigger. Falls back to native on any failure.",
+	"version": "0.2.0",
+	"description": "Pi's native compaction, summarized by a model of your choice, with fallback models and a per-model timeout. Optional early trigger. Falls back to native on any failure.",
 	"keywords": [
 		"pi-package",
 		"pi-extension",
