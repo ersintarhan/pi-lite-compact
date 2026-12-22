@@ -76,8 +76,18 @@ test("loadConfig: missing file, valid, invalid", () => {
 	expect(() => loadConfig(cfgPath)).toThrow("invalid JSON");
 	writeCfg({ model: "noslash" });
 	expect(() => loadConfig(cfgPath)).toThrow("provider/modelId");
+	writeCfg({ model: ["a/b", "c/d/e"] });
+	expect(loadConfig(cfgPath)).toEqual({ model: ["a/b", "c/d/e"] });
+	for (const bad of [["a/b", "noslash"], ["a/b", 7], [["a/b"]], null]) {
+		writeCfg({ model: bad });
+		expect(() => loadConfig(cfgPath)).toThrow("provider/modelId");
+	}
 	writeCfg({ thresholdPercent: 0 });
 	expect(() => loadConfig(cfgPath)).toThrow("thresholdPercent");
+	for (const bad of [0, -1, "600", null, 1e9]) {
+		writeCfg({ timeoutSeconds: bad });
+		expect(() => loadConfig(cfgPath)).toThrow("timeoutSeconds");
+	}
 	writeCfg({ thresholdPercent: "60" });
 	expect(() => loadConfig(cfgPath)).toThrow("thresholdPercent");
 });
@@ -127,7 +137,7 @@ test("configured model: runs pi's compact with that model, auth and instructions
 	expect(apiKey).toBe("k");
 	expect(headers).toEqual({ a: "1" }); // null = deleted header
 	expect(instr).toBe("focus auth");
-	expect(signal).toBe(ev.signal);
+	expect((signal as AbortSignal).aborted).toBe(false);
 	expect(env).toEqual({ E: "1" });
 	expect(notes).toEqual([]);
 });
@@ -140,7 +150,7 @@ test("fallbacks: unknown model, auth failure, compact error, bad config", async 
 		return handlers.session_before_compact!(event(), ctx);
 	};
 	expect(await run({ model: "x/y" })).toBeUndefined();
-	expect(notes[0]).toContain("x/y not found");
+	expect(notes[0]).toContain("x/y: model not found, using native compaction");
 
 	expect(await run({ model: "minimax/MiniMax-M3" }, { ok: false, error: "no key" })).toBeUndefined();
 	expect(notes[0]).toContain("no key");
@@ -155,8 +165,92 @@ test("fallbacks: unknown model, auth failure, compact error, bad config", async 
 	expect(notes[0]).toContain("bad config");
 });
 
-test("aborted compaction fails quietly", async () => {
+test("model list: tried in order until one works, then native", async () => {
+	const models = ["a/one", "b/two", "c/three"];
+	writeCfg({ model: ["x/missing", ...models] });
+	const run = async (failing: string[], authFails: string[] = []) => {
+		compactCalls = [];
+		notes = [];
+		const { handlers, ctx, event } = setup();
+		const name = (m: any) => `${m.provider}/${m.id}`;
+		ctx.modelRegistry.find = (provider: string, id: string) =>
+			(provider === "x" ? undefined : { provider, id, baseUrl: "https://orig" }) as any;
+		ctx.modelRegistry.getApiKeyAndHeaders = (async (m: any) => {
+			if (authFails.includes(name(m))) throw new Error("auth broke");
+			return { ok: true, apiKey: "k" };
+		}) as any;
+		compactImpl = async (_p, m) => {
+			if (failing.includes(name(m))) throw new Error("quota");
+			return { summary: name(m) };
+		};
+		const res = (await handlers.session_before_compact!(event(), ctx)) as any;
+		return { summary: res?.compaction.summary, tried: compactCalls.map((c) => name(c[1])) };
+	};
+
+	expect(await run([])).toEqual({ summary: "a/one", tried: ["a/one"] });
+	expect(notes).toEqual(["lite-compact: x/missing: model not found, trying a/one"]);
+
+	expect(await run(["b/two"], ["a/one"])).toEqual({ summary: "c/three", tried: ["b/two", "c/three"] });
+	expect(notes.slice(1)).toEqual([
+		"lite-compact: a/one: auth broke, trying b/two",
+		"lite-compact: b/two: quota, trying c/three",
+	]);
+
+	expect(await run(models)).toEqual({ summary: undefined, tried: models });
+	expect(notes.at(-1)).toBe("lite-compact: c/three: quota, using native compaction");
+});
+
+test("a hanging model times out and the next one is tried with its own time", async () => {
+	writeCfg({ model: ["minimax/MiniMax-M3", "minimax/MiniMax-M3"], timeoutSeconds: 0.02 });
+	compactImpl = async (...a) => {
+		const signal = a[5] as AbortSignal;
+		if (compactCalls.length > 1) return { summary: signal.aborted ? "already aborted" : "S2" };
+		return new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("aborted"))));
+	};
+	const { handlers, ctx, event } = setup();
+	expect(await handlers.session_before_compact!(event(), ctx)).toEqual({ compaction: { summary: "S2" } });
+	expect(notes).toEqual(["lite-compact: minimax/MiniMax-M3: timed out after 0.02s, trying minimax/MiniMax-M3"]);
+});
+
+test("an aborted or empty result is never used as the summary", async () => {
+	writeCfg({ model: ["minimax/MiniMax-M3", "minimax/MiniMax-M3"], timeoutSeconds: 0.02 });
+	compactImpl = async (...a) => {
+		if (compactCalls.length > 1) return { summary: " \n" };
+		// pi resolves instead of rejecting here; the file lists make the summary look non-empty
+		return new Promise((resolve) =>
+			(a[5] as AbortSignal).addEventListener("abort", () => resolve({ summary: "<read-files>a.ts</read-files>" })),
+		);
+	};
+	const { handlers, ctx, event } = setup();
+	expect(await handlers.session_before_compact!(event(), ctx)).toBeUndefined();
+	expect(notes).toEqual([
+		"lite-compact: minimax/MiniMax-M3: timed out after 0.02s, trying minimax/MiniMax-M3",
+		"lite-compact: minimax/MiniMax-M3: empty summary, using native compaction",
+	]);
+});
+
+test("cancelling reaches the running model", async () => {
 	writeCfg({ model: "minimax/MiniMax-M3" });
+	const ac = new AbortController();
+	compactImpl = async (...a) =>
+		new Promise((_, reject) => {
+			(a[5] as AbortSignal).addEventListener("abort", () => reject(new Error("aborted")));
+			ac.abort();
+		});
+	const { handlers, ctx, event } = setup();
+	expect(await handlers.session_before_compact!(event({ signal: ac.signal }), ctx)).toBeUndefined();
+	expect(notes).toEqual([]);
+});
+
+test("empty model list: native compaction untouched", async () => {
+	writeCfg({ model: [] });
+	const { handlers, ctx, event } = setup();
+	expect(await handlers.session_before_compact!(event(), ctx)).toBeUndefined();
+	expect(notes).toEqual([]);
+});
+
+test("aborted compaction fails quietly", async () => {
+	writeCfg({ model: ["minimax/MiniMax-M3", "minimax/MiniMax-M3"] }); // the second must not run after an abort
 	const ac = new AbortController();
 	compactImpl = async () => {
 		ac.abort();
@@ -164,6 +258,7 @@ test("aborted compaction fails quietly", async () => {
 	};
 	const { handlers, ctx, event } = setup();
 	expect(await handlers.session_before_compact!(event({ signal: ac.signal }), ctx)).toBeUndefined();
+	expect(compactCalls).toHaveLength(1);
 	expect(notes).toEqual([]);
 });
 

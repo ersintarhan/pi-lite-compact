@@ -2,11 +2,12 @@
  * pi-lite-compact: pi's native compaction, summarized by a model of your choice.
  *
  * - session_before_compact: run pi's own `compact()` (same prompt, cut point, split-turn
- *   handling, file lists) with the configured model. Any failure returns nothing, so pi
- *   falls back to native compaction with the session model.
+ *   handling, file lists) with the configured model, or the first of several that works.
+ *   If all fail it returns nothing, so pi falls back to native compaction with the session model.
  * - agent_settled (optional): request a compaction once context crosses thresholdPercent.
  *
  * Config: ~/.pi/agent/lite-compact.json  { "model": "provider/modelId", "thresholdPercent": 60 }
+ *         "model" may also be a list, tried in order.
  */
 
 import { readFileSync } from "node:fs";
@@ -24,11 +25,17 @@ import {
 type CompactionPreparation = SessionBeforeCompactEvent["preparation"];
 
 export interface Config {
-	/** "provider/modelId" that writes summaries. Unset: native compaction, untouched. */
-	model?: string;
+	/** "provider/modelId" that writes summaries, or several to try in order. Unset or empty: native compaction, untouched. */
+	model?: string | string[];
 	/** Compact when an idle session's context reaches this percent. Unset: pi's own trigger only. */
 	thresholdPercent?: number;
+	/** Give up on a summary model after this long and move on to the next. Default: 600. */
+	timeoutSeconds?: number;
 }
+
+// Real mid-run compactions of ~385K tokens took up to 5 minutes, so 5 would cut off working models.
+const DEFAULT_TIMEOUT_SECONDS = 600;
+const MAX_TIMEOUT_SECONDS = 86_400;
 
 export interface Deps {
 	compact: typeof compact;
@@ -49,15 +56,21 @@ export function loadConfig(path: string): Config {
 	} catch (e) {
 		throw new Error(`invalid JSON: ${errMsg(e)}`);
 	}
-	if (cfg.model !== undefined && !parseModelRef(cfg.model)) {
-		throw new Error(`model must be "provider/modelId", got ${JSON.stringify(cfg.model)}`);
+	for (const ref of modelRefs(cfg)) {
+		if (!parseModelRef(ref)) throw new Error(`model must be "provider/modelId", got ${JSON.stringify(ref)}`);
 	}
 	const t = cfg.thresholdPercent;
 	if (t !== undefined && (typeof t !== "number" || !(t > 0 && t <= 100))) {
 		throw new Error(`thresholdPercent must be a number in (0, 100], got ${JSON.stringify(t)}`);
 	}
+	const s = cfg.timeoutSeconds;
+	if (s !== undefined && (typeof s !== "number" || !(s > 0 && s <= MAX_TIMEOUT_SECONDS))) {
+		throw new Error(`timeoutSeconds must be a number in (0, ${MAX_TIMEOUT_SECONDS}], got ${JSON.stringify(s)}`);
+	}
 	return cfg;
 }
+
+const modelRefs = (cfg: Config | undefined): string[] => (cfg?.model === undefined ? [] : [cfg.model].flat());
 
 /** Splits on the first "/": model ids may contain slashes themselves. */
 export function parseModelRef(ref: unknown): [provider: string, id: string] | undefined {
@@ -102,36 +115,55 @@ function readConfig(ctx: ExtensionContext, path: string): Config | undefined {
 
 export function register(pi: ExtensionAPI, deps: Deps): void {
 	pi.on("session_before_compact", async (event, ctx) => {
-		const ref = parseModelRef(readConfig(ctx, deps.configPath)?.model);
-		if (!ref) return;
-		const name = ref.join("/");
-		const model = ctx.modelRegistry.find(...ref);
-		if (!model) return void warn(ctx, `model ${name} not found, using native compaction`);
+		const cfg = readConfig(ctx, deps.configPath);
+		const refs = modelRefs(cfg);
+		const seconds = cfg?.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS;
+		for (const [i, name] of refs.entries()) {
+			const timeout = AbortSignal.timeout(Math.ceil(seconds * 1000));
+			try {
+				return { compaction: await compactWith(name, event, ctx, AbortSignal.any([event.signal, timeout])) };
+			} catch (e) {
+				if (event.signal.aborted) return;
+				const next = refs[i + 1];
+				const reason = timeout.aborted ? `timed out after ${seconds}s` : errMsg(e);
+				warn(ctx, `${name}: ${reason}, ${next ? `trying ${next}` : "using native compaction"}`);
+			}
+		}
+	});
+
+	/** Throws on any failure, so the caller can move on to the next model. */
+	async function compactWith(
+		name: string,
+		event: SessionBeforeCompactEvent,
+		ctx: ExtensionContext,
+		signal: AbortSignal,
+	) {
+		const ref = parseModelRef(name);
+		const model = ref && ctx.modelRegistry.find(...ref);
+		if (!model) throw new Error("model not found");
 		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-		if (!auth.ok) return void warn(ctx, `${name}: ${auth.error}, using native compaction`);
+		if (!auth.ok) throw new Error(auth.error);
 
 		carryFileOps(event.preparation, event.branchEntries);
 		const headers = auth.headers
 			? Object.fromEntries(Object.entries(auth.headers).filter((h): h is [string, string] => h[1] !== null))
 			: undefined;
-		try {
-			const result = await deps.compact(
-				event.preparation,
-				auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model,
-				auth.apiKey,
-				headers,
-				event.customInstructions,
-				event.signal,
-				undefined,
-				undefined,
-				auth.env,
-			);
-			return { compaction: result };
-		} catch (e) {
-			if (!event.signal.aborted) warn(ctx, `${name} failed (${errMsg(e)}), using native compaction`);
-			return;
-		}
-	});
+		const result = await deps.compact(
+			event.preparation,
+			auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model,
+			auth.apiKey,
+			headers,
+			event.customInstructions,
+			signal,
+			undefined,
+			undefined,
+			auth.env,
+		);
+		// Pi's compact() can resolve with an empty summary when its request is aborted. Using it would erase the history.
+		signal.throwIfAborted();
+		if (!result.summary.trim()) throw new Error("empty summary");
+		return result;
+	}
 
 	// ponytail: a failing compaction is retried on every settle; add a cooldown if that gets noisy.
 	let compacting = false;
