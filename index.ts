@@ -4,6 +4,7 @@
  * - session_before_compact: run pi's own `compact()` (same prompt, cut point, split-turn
  *   handling, file lists) with the configured model, or the first of several that works.
  *   If all fail it returns nothing, so pi falls back to native compaction with the session model.
+ *   With "anchors": true, anchors.ts first tries to build the summary without any model.
  * - agent_settled (optional): request a compaction once context crosses thresholdPercent.
  *
  * Config: ~/.pi/agent/lite-compact.json  { "model": "provider/modelId", "thresholdPercent": 60 }
@@ -21,6 +22,7 @@ import {
 	type SessionBeforeCompactEvent,
 	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
+import { compactFromAnchors } from "./anchors";
 
 type CompactionPreparation = SessionBeforeCompactEvent["preparation"];
 
@@ -31,6 +33,8 @@ export interface Config {
 	thresholdPercent?: number;
 	/** Give up on a summary model after this long and move on to the next. Default: 600. */
 	timeoutSeconds?: number;
+	/** Build the summary from the session's anchors, without a model, when they cover it. Default: false. */
+	anchors?: boolean;
 }
 
 // Real mid-run compactions of ~385K tokens took up to 5 minutes, so 5 would cut off working models.
@@ -62,6 +66,9 @@ export function loadConfig(path: string): Config {
 	const t = cfg.thresholdPercent;
 	if (t !== undefined && (typeof t !== "number" || !(t > 0 && t <= 100))) {
 		throw new Error(`thresholdPercent must be a number in (0, 100], got ${JSON.stringify(t)}`);
+	}
+	if (cfg.anchors !== undefined && typeof cfg.anchors !== "boolean") {
+		throw new Error(`anchors must be true or false, got ${JSON.stringify(cfg.anchors)}`);
 	}
 	const s = cfg.timeoutSeconds;
 	if (s !== undefined && (typeof s !== "number" || !(s > 0 && s <= MAX_TIMEOUT_SECONDS))) {
@@ -116,6 +123,15 @@ function readConfig(ctx: ExtensionContext, path: string): Config | undefined {
 export function register(pi: ExtensionAPI, deps: Deps): void {
 	pi.on("session_before_compact", async (event, ctx) => {
 		const cfg = readConfig(ctx, deps.configPath);
+		if (cfg?.anchors) {
+			carryFileOps(event.preparation, event.branchEntries);
+			const result = compactFromAnchors(event);
+			if (result) {
+				const { anchorCount, ...compaction } = result;
+				ctx.ui.notify(`lite-compact: compacted from ${anchorCount} anchors, no model call`, "info");
+				return { compaction };
+			}
+		}
 		const refs = modelRefs(cfg);
 		const seconds = cfg?.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS;
 		for (const [i, name] of refs.entries()) {

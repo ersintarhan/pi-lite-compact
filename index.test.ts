@@ -84,6 +84,8 @@ test("loadConfig: missing file, valid, invalid", () => {
 	}
 	writeCfg({ thresholdPercent: 0 });
 	expect(() => loadConfig(cfgPath)).toThrow("thresholdPercent");
+	writeCfg({ anchors: "yes" });
+	expect(() => loadConfig(cfgPath)).toThrow("anchors must be");
 	for (const bad of [0, -1, "600", null, 1e9]) {
 		writeCfg({ timeoutSeconds: bad });
 		expect(() => loadConfig(cfgPath)).toThrow("timeoutSeconds");
@@ -240,6 +242,31 @@ test("cancelling reaches the running model", async () => {
 	const { handlers, ctx, event } = setup();
 	expect(await handlers.session_before_compact!(event({ signal: ac.signal }), ctx)).toBeUndefined();
 	expect(notes).toEqual([]);
+});
+
+test("anchors: no model call when they cover the history, the model otherwise", async () => {
+	const anchors = ["a", "b", "c"].flatMap((name) => [
+		{ type: "message", id: `${name}1`, message: { role: "assistant", content: [{ type: "toolCall", id: name, name: "context", arguments: {} }] } },
+		{ type: "message", id: `${name}2`, message: { role: "toolResult", toolCallId: name, content: [], details: { anchor: { name, summary: "S" } } } },
+	]);
+	const branchEntries = [...anchors, { type: "message", id: "e9", message: { role: "assistant", content: [] } }];
+	const preparation = { ...prep(), tokensBefore: 100_000, settings: { keepRecentTokens: 1000 } };
+	const run = async (cfg: object, over: object = {}) => {
+		writeCfg({ model: "minimax/MiniMax-M3", ...cfg });
+		compactCalls = [];
+		const { handlers, ctx, event } = setup();
+		return (await handlers.session_before_compact!(event({ preparation, branchEntries, customInstructions: undefined, ...over }), ctx)) as any;
+	};
+	const res = await run({ anchors: true });
+	expect(Object.keys(res.compaction).sort()).toEqual(["details", "firstKeptEntryId", "summary", "tokensBefore"]);
+	expect(res.compaction.firstKeptEntryId).toBe("c1");
+	expect(compactCalls).toHaveLength(0);
+	expect(notes).toEqual(["lite-compact: compacted from 3 anchors, no model call"]);
+
+	await run({}); // off by default
+	expect(compactCalls).toHaveLength(1);
+	await run({ anchors: true }, { branchEntries: [] });
+	expect(compactCalls).toHaveLength(1);
 });
 
 test("empty model list: native compaction untouched", async () => {

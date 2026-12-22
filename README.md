@@ -5,10 +5,11 @@ Pi's native compaction, but summarized by a model you choose.
 - **Custom summary model.** On `session_before_compact` it calls pi's own exported `compact()` with your model. You keep pi's prompt, cut point, split-turn handling, iterative previous summary and file lists. Nothing is reimplemented.
 - **Fallback models.** `model` can be a list. If a model is missing, its auth fails, the call errors (for example because its context is too small) or it takes longer than `timeoutSeconds`, the next one is tried.
 - **Native fallback.** When every model has failed, the hook returns nothing and pi compacts natively with the session model.
+- **Optional: no model at all.** With `anchors`, sessions that left enough checkpoints are compacted from those, instantly and for free. See [Anchors](#anchors).
 - **Optional early trigger.** With `thresholdPercent`, it requests a compaction when an idle session's context reaches that percentage.
 - **File lists survive.** Pi only carries file lists forward from its own compactions. This extension re-adds them from the previous one.
 
-About 190 lines, one file, no runtime dependencies.
+Two small files, no runtime dependencies.
 
 ## Install
 
@@ -41,10 +42,24 @@ With fallbacks:
 | `model` | unset: native compaction untouched | `provider/modelId` that writes the summary, or a list of them tried in order. Model ids may contain `/`. |
 | `thresholdPercent` | unset: pi's own trigger only | Compact after the agent settles once context is at or above this percentage of the window. |
 | `timeoutSeconds` | `600` | Time limit per model. Large contexts can legitimately take 5 minutes. Pi's native fallback is not limited. |
+| `anchors` | `false` | Build the summary from the session's anchors when they cover it. |
 
 The keep/reserve budgets are still controlled by pi's `compaction` settings (`keepRecentTokens`, `reserveTokens`, `modelOverrides`).
 
 `thresholdPercent` works even when `compaction.enabled` is `false`. It requests the same compaction that `/compact` does. `/compact [instructions]` also uses the configured model.
+
+## Anchors
+
+An anchor is a checkpoint the model writes while it works, with the `context` tool of [pi-toolkit](https://github.com/ersintarhan/pi-toolkit). With `"anchors": true`, compaction appends the new anchors and your messages to the previous summary word for word. No model is called, and old checkpoints are not summarized over and over. The last 10 anchors stay whole; older ones shrink to a name, an ID and one line, which keeps the context small. `recall` with that ID reads them in full (pi-toolkit 0.20 or later).
+
+The configured models (then pi's native compaction) still write the summary when:
+
+- there are fewer than 3 anchors since the last compaction,
+- more than `keepRecentTokens` of work after the last anchor would be lost,
+- the summary would still exceed about 30K tokens, or a fifth of the context. The model then condenses it,
+- you ran `/compact` with instructions.
+
+What no anchor mentions is not in the summary. It stays in the session file.
 
 ## Development
 
