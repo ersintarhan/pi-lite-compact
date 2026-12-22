@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { compactFromAnchors } from "./anchors";
+import { compactFromAnchors, fileLists } from "./anchors";
 
 // --- fakes -------------------------------------------------------------------------------
 
@@ -84,7 +84,7 @@ test("long user messages are cut, anchors never", () => {
 
 test("under pressure only the last five stay whole, also shortening inside the previous summary", () => {
 	const tail = work();
-	const text = (c: string) => `${c} starts\n${c.repeat(20_000)}`;
+	const text = (c: string) => `${c} starts\n${c.repeat(7_000)}`;
 	const old = ["a", "b"].flatMap((n) => anchor(n, text(n)));
 	const kept = work();
 	const branch = [...old, kept, ...["c", "d", "e", "f", "g", "h"].flatMap((n) => anchor(n, text(n))), tail];
@@ -93,7 +93,7 @@ test("under pressure only the last five stay whole, also shortening inside the p
 	const edited = new Set(["m.ts"]);
 	const res = run(branch, tail, { previousSummary, fileOps: { read: new Set(), written: new Set(), edited } })!;
 	const s = res.summary;
-	expect(s.length).toBeLessThanOrEqual(120_000);
+	expect(s.length).toBeLessThanOrEqual(40_000);
 	expect(s).toStartWith(`- Checkpoint a [${old[1].id}]: a starts aaa`);
 	expect(s).toContain(`- Checkpoint b [${old[3].id}]: b starts bbb`);
 	for (const c of ["c", "d", "e", "f", "g"]) expect(s).toContain(text(c)); // the last five stay whole; h is in the raw tail
@@ -109,7 +109,7 @@ test("under pressure only the last five stay whole, also shortening inside the p
 test("with room to spare the last ten stay whole and older ones are one line", () => {
 	const tail = work();
 	const names = [..."abcdefghijklm"]; // m is in the raw tail, so c..l are the last ten summarized
-	const branch = [user("go"), ...names.flatMap((n) => anchor(n, `${n} ${"long ".repeat(300)}`)), tail];
+	const branch = [user("go"), ...names.flatMap((n) => anchor(n, `${n} ${"long ".repeat(200)}`)), tail];
 	const { summary } = run(branch, tail)!;
 	expect(summary.match(/^- Checkpoint \w/gm)).toEqual(["- Checkpoint a", "- Checkpoint b"]);
 	expect(summary.match(/^## Checkpoint: \w/gm)).toHaveLength(10);
@@ -124,11 +124,21 @@ test("leaves it to a model when anchors do not cover the history", () => {
 	expect(run([user("go"), ...anchor("a"), ...anchor("b"), tail], tail)).toBeUndefined();
 	// too much work since the last one
 	expect(run([user("go"), ...abc, work(100_000), tail], tail)).toBeUndefined();
-	// over budget: 30K tokens, or a fifth of a small context
-	expect(run([user("go"), ...anchor("big", "x".repeat(121_000)), ...abc, tail], tail)).toBeUndefined();
+	// over budget: 10K tokens, or a fifth of a small context
+	expect(run([user("go"), ...anchor("big", "x".repeat(41_000)), ...abc, tail], tail)).toBeUndefined();
 	expect(run([user("go"), ...anchor("mid", "x".repeat(9_000)), ...abc, tail], tail, { tokensBefore: 10_000 })).toBeUndefined();
 	// the user asked for a specific summary
 	expect(run([user("go"), ...abc, tail], tail, { customInstructions: "focus auth" })).toBeUndefined();
 	// unknown cut point
 	expect(run([user("go"), ...abc, tail], { id: "gone" })).toBeUndefined();
+});
+
+test("file lists: latest ones, no temp files, full lists for the details", () => {
+	const paths = Array.from({ length: 45 }, (_, i) => `f${i}.ts`);
+	const res = fileLists({ read: new Set(["f1.ts", "/tmp/a.log"]), written: new Set(["/tmp/x.py"]), edited: new Set(paths) });
+	expect(res.modifiedFiles).toHaveLength(46);
+	expect(res.readFiles).toEqual(["/tmp/a.log"]);
+	expect(res.blocks).toHaveLength(1);
+	expect(res.blocks[0]).toStartWith("<modified-files>\n(5 earlier ones not shown)\nf5.ts\n");
+	expect(res.blocks[0]).toEndWith("f44.ts\n</modified-files>");
 });

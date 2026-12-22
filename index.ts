@@ -20,11 +20,8 @@ import {
 	type ExtensionContext,
 	getAgentDir,
 	type SessionBeforeCompactEvent,
-	type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { compactFromAnchors } from "./anchors";
-
-type CompactionPreparation = SessionBeforeCompactEvent["preparation"];
+import { compactFromAnchors, fileLists, olderSummaries, withoutFooter, withoutOlderSummaries } from "./anchors";
 
 export interface Config {
 	/** "provider/modelId" that writes summaries, or several to try in order. Unset or empty: native compaction, untouched. */
@@ -88,21 +85,17 @@ export function parseModelRef(ref: unknown): [provider: string, id: string] | un
 }
 
 /**
- * Pi carries file lists forward only from its own compactions (fromHook=false), so our
- * entries would drop them on the next run. Re-add the previous compaction's lists.
+ * Pi's update prompt says to preserve everything, so a long session's summary only ever grows. This goes
+ * after that prompt and overrides it.
  */
-export function carryFileOps(prep: CompactionPreparation, branch: SessionEntry[]): void {
-	const prev = branch.findLast((e) => e.type === "compaction");
-	const d = prev?.type === "compaction" ? (prev.details as Record<string, unknown> | undefined) : undefined;
-	if (!d || typeof d !== "object") return;
-	for (const [key, set] of [
-		["readFiles", prep.fileOps.read],
-		["modifiedFiles", prep.fileOps.edited],
-	] as const) {
-		const files = d[key];
-		if (Array.isArray(files)) for (const f of files) if (typeof f === "string") set.add(f);
-	}
-}
+const SIZE_RULES = `the user's current goal and open work.
+
+SIZE LIMIT. This overrides "PRESERVE all existing information" and "preserve all previous" above. The whole summary must stay under 24,000 characters (about 3,500 words), even when the previous summary is longer. Rewrite and condense the previous summary, do not copy it:
+- Done: one short line per finished topic, at most 25 lines. Merge related work. Keep an ID (PR, commit, version) only if open work still refers to it. Call something done only if the user confirmed it or a result shows it.
+- Standing instructions, limits and things the user asked never to do or write down: carry over every single one, shortened to one line but never left out.
+- Keep complete: open work, blockers, questions waiting for an answer and from whom.
+- Decisions: keep every one that is still in force, above all the user's own, in one line each with the reason in a few words. Being old is no reason to drop one, only being replaced is.
+- Leave out what was replaced or no longer matters, and details that can be read again from a file, PR or document. Name where to find them instead.`;
 
 export function overThreshold(usage: ContextUsage | undefined, thresholdPercent: number): boolean {
 	return usage?.percent != null && usage.percent >= thresholdPercent;
@@ -124,7 +117,6 @@ export function register(pi: ExtensionAPI, deps: Deps): void {
 	pi.on("session_before_compact", async (event, ctx) => {
 		const cfg = readConfig(ctx, deps.configPath);
 		if (cfg?.anchors) {
-			carryFileOps(event.preparation, event.branchEntries);
 			const result = compactFromAnchors(event);
 			if (result) {
 				const { anchorCount, ...compaction } = result;
@@ -160,16 +152,17 @@ export function register(pi: ExtensionAPI, deps: Deps): void {
 		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
 		if (!auth.ok) throw new Error(auth.error);
 
-		carryFileOps(event.preparation, event.branchEntries);
+		const prep = event.preparation;
+		const focus = event.customInstructions?.trim();
 		const headers = auth.headers
 			? Object.fromEntries(Object.entries(auth.headers).filter((h): h is [string, string] => h[1] !== null))
 			: undefined;
 		const result = await deps.compact(
-			event.preparation,
+			{ ...prep, previousSummary: prep.previousSummary && withoutOlderSummaries(withoutFooter(prep.previousSummary)) },
 			auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model,
 			auth.apiKey,
 			headers,
-			event.customInstructions,
+			focus ? `${focus}\n\nAlso: ${SIZE_RULES}` : SIZE_RULES,
 			signal,
 			undefined,
 			undefined,
@@ -177,8 +170,12 @@ export function register(pi: ExtensionAPI, deps: Deps): void {
 		);
 		// Pi's compact() can resolve with an empty summary when its request is aborted. Using it would erase the history.
 		signal.throwIfAborted();
-		if (!result.summary.trim()) throw new Error("empty summary");
-		return result;
+		const summary = withoutOlderSummaries(withoutFooter(result.summary));
+		if (!summary) throw new Error("empty summary");
+		const { readFiles, modifiedFiles, blocks } = fileLists(prep.fileOps);
+		const session = prep.previousSummary && ctx.sessionManager.getSessionFile();
+		const older = session ? [olderSummaries(session)] : [];
+		return { ...result, summary: [summary, ...older, ...blocks].join("\n\n"), details: { readFiles, modifiedFiles } };
 	}
 
 	// ponytail: a failing compaction is retried on every settle; add a cooldown if that gets noisy.

@@ -2,7 +2,7 @@ import { beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { carryFileOps, type Deps, loadConfig, overThreshold, parseModelRef, register } from "./index";
+import { type Deps, loadConfig, overThreshold, parseModelRef, register } from "./index";
 
 // --- fakes -------------------------------------------------------------------------------
 
@@ -37,6 +37,7 @@ function setup(auth: any = { ok: true, apiKey: "k", headers: { a: "1", gone: nul
 			find: (p: string, id: string) => (p === MODEL.provider && id === MODEL.id ? MODEL : undefined),
 			getApiKeyAndHeaders: async () => auth,
 		},
+		sessionManager: { getSessionFile: () => "/s.jsonl" as string | undefined },
 		isIdle: () => true,
 		hasPendingMessages: () => false,
 		getContextUsage: () => ({ tokens: 70, contextWindow: 100, percent: 70 }),
@@ -94,23 +95,6 @@ test("loadConfig: missing file, valid, invalid", () => {
 	expect(() => loadConfig(cfgPath)).toThrow("thresholdPercent");
 });
 
-test("carryFileOps re-adds the previous compaction's file lists", () => {
-	const p = prep();
-	p.fileOps.read.add("own.ts");
-	carryFileOps(p, [
-		{ type: "compaction", details: { readFiles: ["old.ts"], modifiedFiles: ["stale.ts"] } },
-		{ type: "message" },
-		{ type: "compaction", fromHook: true, details: { readFiles: ["a.ts", 7], modifiedFiles: ["b.ts"] } },
-		{ type: "message" },
-	] as any);
-	expect([...p.fileOps.read]).toEqual(["own.ts", "a.ts"]);
-	expect([...p.fileOps.edited]).toEqual(["b.ts"]);
-
-	const q = prep();
-	carryFileOps(q, [{ type: "compaction" }, { type: "message" }] as any); // no details: no-op
-	expect(q.fileOps.read.size + q.fileOps.edited.size).toBe(0);
-});
-
 test("overThreshold", () => {
 	expect(overThreshold({ tokens: 60, contextWindow: 100, percent: 60 }, 60)).toBe(true);
 	expect(overThreshold({ tokens: 59, contextWindow: 100, percent: 59.9 }, 60)).toBe(false);
@@ -132,16 +116,34 @@ test("configured model: runs pi's compact with that model, auth and instructions
 	const { handlers, ctx, event } = setup({ ok: true, apiKey: "k", headers: { a: "1", gone: null }, baseUrl: "https://proxy", env: { E: "1" } });
 	const ev = event();
 	const res = await handlers.session_before_compact!(ev, ctx);
-	expect(res).toEqual({ compaction: { summary: "S", firstKeptEntryId: "e9", tokensBefore: 1000 } });
+	expect(res).toEqual({ compaction: { summary: "S", firstKeptEntryId: "e9", tokensBefore: 1000, details: { readFiles: [], modifiedFiles: [] } } });
 	const [p, model, apiKey, headers, instr, signal, , , env] = compactCalls[0]!;
-	expect(p).toBe(ev.preparation);
+	expect(p).toEqual({ ...ev.preparation, previousSummary: undefined });
 	expect(model).toEqual({ ...MODEL, baseUrl: "https://proxy" });
 	expect(apiKey).toBe("k");
 	expect(headers).toEqual({ a: "1" }); // null = deleted header
-	expect(instr).toBe("focus auth");
+	expect(instr).toStartWith("focus auth\n\nAlso: ");
+	expect(instr).toContain("SIZE LIMIT");
 	expect((signal as AbortSignal).aborted).toBe(false);
 	expect(env).toEqual({ E: "1" });
 	expect(notes).toEqual([]);
+});
+
+test("old file lists stay out of the prompt and only this window's files are listed", async () => {
+	writeCfg({ model: "minimax/MiniMax-M3" });
+	const old = "OLD\n\nEarlier summaries of this session had more detail. Search them with: x\n\n<modified-files>\nold.ts\n</modified-files>";
+	compactImpl = async () => ({ summary: "NEW\n\n<modified-files>\nnew.ts\n</modified-files>" });
+	const { handlers, ctx, event } = setup();
+	const preparation = { ...prep(), previousSummary: old, fileOps: { ...fileOps(), edited: new Set(["/tmp/x.py", "new.ts"]) } };
+	const branchEntries = [{ type: "compaction", fromHook: true, details: { readFiles: [], modifiedFiles: ["old.ts"] } }];
+	const run = async () => ((await handlers.session_before_compact!(event({ preparation, branchEntries }), ctx)) as any).compaction;
+	const res = await run();
+	expect((compactCalls[0]![0] as any).previousSummary).toBe("OLD");
+	expect(res.summary).toMatch(/^NEW\n\nEarlier summaries .* '\/s\.jsonl' .*\n\n<modified-files>\nnew\.ts\n<\/modified-files>$/);
+	expect(res.details.modifiedFiles).toEqual(["/tmp/x.py", "new.ts"]);
+
+	ctx.sessionManager.getSessionFile = () => undefined; // not saved to disk
+	expect((await run()).summary).toBe("NEW\n\n<modified-files>\nnew.ts\n</modified-files>");
 });
 
 test("fallbacks: unknown model, auth failure, compact error, bad config", async () => {
@@ -210,7 +212,7 @@ test("a hanging model times out and the next one is tried with its own time", as
 		return new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("aborted"))));
 	};
 	const { handlers, ctx, event } = setup();
-	expect(await handlers.session_before_compact!(event(), ctx)).toEqual({ compaction: { summary: "S2" } });
+	expect(await handlers.session_before_compact!(event(), ctx)).toMatchObject({ compaction: { summary: "S2" } });
 	expect(notes).toEqual(["lite-compact: minimax/MiniMax-M3: timed out after 0.02s, trying minimax/MiniMax-M3"]);
 });
 

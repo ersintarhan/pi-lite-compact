@@ -2,12 +2,13 @@
 
 Pi's native compaction, but summarized by a model you choose.
 
-- **Custom summary model.** On `session_before_compact` it calls pi's own exported `compact()` with your model. You keep pi's prompt, cut point, split-turn handling, iterative previous summary and file lists. Nothing is reimplemented.
+- **Custom summary model.** On `session_before_compact` it calls pi's own exported `compact()` with your model. You keep pi's prompt, cut point, split-turn handling and iterative previous summary.
 - **Fallback models.** `model` can be a list. If a model is missing, its auth fails, the call errors (for example because its context is too small) or it takes longer than `timeoutSeconds`, the next one is tried.
 - **Native fallback.** When every model has failed, the hook returns nothing and pi compacts natively with the session model.
 - **Optional: no model at all.** With `anchors`, sessions that left enough checkpoints are compacted from those, instantly and for free. See [Anchors](#anchors).
 - **Optional early trigger.** With `thresholdPercent`, it requests a compaction when an idle session's context reaches that percentage.
-- **File lists survive.** Pi only carries file lists forward from its own compactions. This extension re-adds them from the previous one.
+- **Summaries stay small.** Pi's prompt preserves everything, so long sessions carry an ever longer summary. The model is asked to stay under about 24,000 characters: finished work shrinks to one line per topic, while open work, your standing instructions and decisions in force are kept. This is a request, so some summaries come out longer, and old detail can be lost. The summary ends with a command that searches the earlier ones in the session file.
+- **Short file lists.** Only files touched since the last compaction, at most 40 modified and 10 read, without `/tmp`. The entry's `details` hold the full lists of that compaction.
 
 Two small files, no runtime dependencies.
 
@@ -44,7 +45,7 @@ With fallbacks:
 | `timeoutSeconds` | `600` | Time limit per model. Large contexts can legitimately take 5 minutes. Pi's native fallback is not limited. |
 | `anchors` | `false` | Build the summary from the session's anchors when they cover it. |
 
-The keep/reserve budgets are still controlled by pi's `compaction` settings (`keepRecentTokens`, `reserveTokens`, `modelOverrides`).
+The keep/reserve budgets are still controlled by pi's `compaction` settings (`keepRecentTokens`, `reserveTokens`, `modelOverrides`). `keepRecentTokens` (pi's default: 20,000) comes on top of the summary, so lower it for a smaller context after compaction.
 
 `thresholdPercent` works even when `compaction.enabled` is `false`. It requests the same compaction that `/compact` does. `/compact [instructions]` also uses the configured model.
 
@@ -56,7 +57,7 @@ The configured models (then pi's native compaction) still write the summary when
 
 - there are fewer than 3 anchors since the last compaction,
 - more than `keepRecentTokens` of work after the last anchor would be lost,
-- the summary would still exceed about 30K tokens, or a fifth of the context. The model then condenses it,
+- the summary would still exceed 40,000 characters, or a fifth of the context. The model then condenses it,
 - you ran `/compact` with instructions.
 
 What no anchor mentions is not in the summary. It stays in the session file.

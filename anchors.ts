@@ -17,7 +17,8 @@ import {
 
 /** Fewer checkpoints than this say too little about a whole context window. */
 const MIN_ANCHORS = 3;
-const MAX_SUMMARY_TOKENS = 30_000;
+/** By pi's estimate of 4 characters per token. Claude counts closer to 2.5, so this is about 16K real tokens. */
+const MAX_SUMMARY_TOKENS = 10_000;
 /** Keeps the summary proportionate on small context windows. */
 const MAX_SUMMARY_SHARE = 0.2;
 const MAX_USER_CHARS = 4_000;
@@ -26,6 +27,8 @@ const KEEP_FULL = 10;
 /** How many of those are still kept whole when space runs out. */
 const MIN_FULL = 5;
 const SHORT_CHARS = 160;
+const MAX_MODIFIED_FILES = 40;
+const MAX_READ_FILES = 10;
 const SHORTENED =
 	"Checkpoints shown as a single line are shortened. Before relying on one, read it in full with context(action='recall', target='<id>').";
 const NEWER = "The entries below are newer than the summary above. Where they differ, the latest one is right.";
@@ -68,13 +71,7 @@ export function compactFromAnchors(
 
 	const parts = branch.slice(start, cut).flatMap(render);
 	const previous = prep.previousSummary && withoutFooter(prep.previousSummary);
-	const modified = new Set([...prep.fileOps.edited, ...prep.fileOps.written]);
-	const modifiedFiles = [...modified].sort();
-	const readFiles = [...prep.fileOps.read].filter((f) => !modified.has(f)).sort();
-	const files = [
-		...(readFiles.length ? [`<read-files>\n${readFiles.join("\n")}\n</read-files>`] : []),
-		...(modifiedFiles.length ? [`<modified-files>\n${modifiedFiles.join("\n")}\n</modified-files>`] : []),
-	];
+	const { readFiles, modifiedFiles, blocks: files } = fileLists(prep.fileOps);
 	const body = [
 		...(previous ? [previous] : []),
 		...(previous && parts.length && !previous.includes(NEWER) ? [NEWER] : []),
@@ -146,8 +143,35 @@ function render(entry: SessionEntry): string[] {
 	return [`## User message\n${rest > 0 ? `${text.slice(0, MAX_USER_CHARS)}\n(${rest} more characters not shown)` : text}`];
 }
 
-/** The file lists are cumulative and, like the note, re-added at the end, so older copies are only noise. */
-function withoutFooter(summary: string): string {
+/**
+ * The files touched since the last compaction, latest last. Full lists go in the entry's details; the
+ * summary shows a bounded part, without temp files. Git knows better what changed before that.
+ */
+export function fileLists(ops: SessionBeforeCompactEvent["preparation"]["fileOps"]) {
+	const modified = new Set([...ops.edited, ...ops.written]);
+	const modifiedFiles = [...modified];
+	const readFiles = [...ops.read].filter((f) => !modified.has(f));
+	const block = (tag: string, all: string[], max: number) => {
+		const files = all.filter((f) => !/^(\/private)?\/tmp\//.test(f));
+		const more = files.length - max;
+		const lines = [...(more > 0 ? [`(${more} earlier ones not shown)`] : []), ...files.slice(-max)];
+		return files.length ? [`<${tag}>\n${lines.join("\n")}\n</${tag}>`] : [];
+	};
+	return {
+		readFiles,
+		modifiedFiles,
+		blocks: [...block("read-files", readFiles, MAX_READ_FILES), ...block("modified-files", modifiedFiles, MAX_MODIFIED_FILES)],
+	};
+}
+
+/** Condensing loses some old detail. Every summary stays in the session file, so say how to search them. */
+export const olderSummaries = (sessionFile: string) =>
+	`Earlier summaries of this session had more detail. Search them with: jq -r 'select(.type=="compaction").summary' '${sessionFile}' | grep -i '<word>'`;
+
+export const withoutOlderSummaries = (text: string) => text.replace(/^Earlier summaries of this session had more detail\..*$/gm, "").trim();
+
+/** The file lists and the shortening note are written anew at the end of every summary, so older copies are only noise. */
+export function withoutFooter(summary: string): string {
 	const text = summary.replace(/(\s*<(read-files|modified-files)>\n[^<]*\n<\/\2>)+\s*$/, "").trim();
 	return text.endsWith(SHORTENED) ? text.slice(0, -SHORTENED.length).trim() : text;
 }
