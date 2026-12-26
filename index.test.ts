@@ -146,6 +146,15 @@ test("old file lists stay out of the prompt and only this window's files are lis
 	expect((await run()).summary).toBe("NEW\n\n<modified-files>\nnew.ts\n</modified-files>");
 });
 
+test("hashes in the summary are checked against the session", async () => {
+	writeCfg({ model: "minimax/MiniMax-M3" });
+	compactImpl = async () => ({ summary: "merged 8f49b71f0572bbbb" });
+	const { handlers, ctx, event } = setup();
+	const branchEntries = [{ type: "message", id: "m", message: { role: "user", content: "commit 8f49b71f05728caa" } }];
+	const res = (await handlers.session_before_compact!(event({ branchEntries }), ctx)) as any;
+	expect(res.compaction.summary).toBe("merged 8f49b71f05728caa");
+});
+
 test("fallbacks: unknown model, auth failure, compact error, bad config", async () => {
 	const run = async (cfg: unknown, auth?: any) => {
 		writeCfg(cfg);

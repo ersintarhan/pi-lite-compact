@@ -19,6 +19,7 @@
 	"files": [
 		"index.ts",
 		"anchors.ts",
+		"hashes.ts",
 		"README.md",
 		"LICENSE"
 	],

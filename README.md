@@ -8,9 +8,10 @@ Pi's native compaction, but summarized by a model you choose.
 - **Optional: no model at all.** With `anchors`, sessions that left enough checkpoints are compacted from those, instantly and for free. See [Anchors](#anchors).
 - **Optional early trigger.** With `thresholdPercent`, it requests a compaction when an idle session's context reaches that percentage.
 - **Summaries stay small.** Pi's prompt preserves everything, so long sessions carry an ever longer summary. The model is asked to stay under about 24,000 characters: finished work shrinks to one line per topic, while open work, your standing instructions and decisions in force are kept. This is a request, so some summaries come out longer, and old detail can be lost. The summary ends with a command that searches the earlier ones in the session file.
+- **Checked commit hashes.** Models sometimes miscopy a hash, and later summaries repeat it. Every hash is looked up in the session: a miscopied one is corrected from its first 7 characters, or marked with `[check: ...]` when nothing matches. Full 40-character hashes are shortened to 8. No model is called for this.
 - **Short file lists.** Only files touched since the last compaction, at most 40 modified and 10 read, without `/tmp`. The entry's `details` hold the full lists of that compaction.
 
-Two small files, no runtime dependencies.
+Three small files, no runtime dependencies.
 
 ## Install
 

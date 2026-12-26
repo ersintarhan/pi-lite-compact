@@ -22,6 +22,7 @@ import {
 	type SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
 import { compactFromAnchors, fileLists, olderSummaries, withoutFooter, withoutOlderSummaries } from "./anchors";
+import { checkHashes } from "./hashes";
 
 export interface Config {
 	/** "provider/modelId" that writes summaries, or several to try in order. Unset or empty: native compaction, untouched. */
@@ -170,8 +171,9 @@ export function register(pi: ExtensionAPI, deps: Deps): void {
 		);
 		// Pi's compact() can resolve with an empty summary when its request is aborted. Using it would erase the history.
 		signal.throwIfAborted();
-		const summary = withoutOlderSummaries(withoutFooter(result.summary));
-		if (!summary) throw new Error("empty summary");
+		const written = withoutOlderSummaries(withoutFooter(result.summary));
+		if (!written) throw new Error("empty summary");
+		const summary = checkHashes(written, event.branchEntries, prep.previousSummary);
 		const { readFiles, modifiedFiles, blocks } = fileLists(prep.fileOps);
 		const session = prep.previousSummary && ctx.sessionManager.getSessionFile();
 		const older = session ? [olderSummaries(session)] : [];
